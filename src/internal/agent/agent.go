@@ -130,29 +130,45 @@ func (a *agent) sample(ctx context.Context) error {
 		return fmt.Errorf("scan %s: %w", a.cfg.CgroupRoot, err)
 	}
 	r := report.Node{Node: a.cfg.Node, Time: time.Now().UTC()}
+	container := func(id string, m meta) report.Container {
+		c := report.Container{
+			Namespace: m.pod.Namespace, Pod: m.pod.Name, PodUID: string(m.pod.UID),
+			Container: m.c.Name, ContainerID: id,
+			RequestBytes: m.c.Resources.Requests.Memory().Value(),
+			LimitBytes:   m.c.Resources.Limits.Memory().Value(),
+			Restarts:     m.st.RestartCount,
+			Threshold:    m.pod.Annotations[v1.ThresholdAnnotation],
+		}
+		if t := m.st.LastTerminationState.Terminated; t != nil {
+			c.LastTerminated = t.Reason
+		}
+		if t := m.st.State.Terminated; t != nil {
+			c.LastTerminated = t.Reason // ended and not restarted yet: the newest ending
+		}
+		if ref := metav1.GetControllerOf(m.pod); ref != nil {
+			c.OwnerKind, c.OwnerName = ref.Kind, ref.Name
+		}
+		return c
+	}
+	seen := map[string]bool{}
 	for _, s := range stats {
 		m, ok := byID[s.ContainerID]
 		if !ok {
 			continue // a sandbox (pause) container or a pod that just left
 		}
-		c := report.Container{
-			Namespace: m.pod.Namespace, Pod: m.pod.Name, PodUID: string(m.pod.UID),
-			Container: m.c.Name, ContainerID: s.ContainerID,
-			RequestBytes: m.c.Resources.Requests.Memory().Value(),
-			LimitBytes:   m.c.Resources.Limits.Memory().Value(),
-			Restarts:     m.st.RestartCount,
-			WorkingSet:   s.WorkingSet, Usage: s.Usage, Peak: s.Peak,
-			OOMKills: s.OOMKills, MaxEvents: s.MaxEvents, HighEvents: s.HighEvents,
-			PressureSomeUsec: s.PressureSomeUsec, PressureFullUsec: s.PressureFullUsec,
-			Threshold: m.pod.Annotations[v1.ThresholdAnnotation],
-		}
-		if t := m.st.LastTerminationState.Terminated; t != nil {
-			c.LastTerminated = t.Reason
-		}
-		if ref := metav1.GetControllerOf(m.pod); ref != nil {
-			c.OwnerKind, c.OwnerName = ref.Kind, ref.Name
-		}
+		seen[s.ContainerID] = true
+		c := container(s.ContainerID, m)
+		c.WorkingSet, c.Usage, c.Peak = s.WorkingSet, s.Usage, s.Peak
+		c.OOMKills, c.MaxEvents, c.HighEvents = s.OOMKills, s.MaxEvents, s.HighEvents
+		c.PressureSomeUsec, c.PressureFullUsec = s.PressureSomeUsec, s.PressureFullUsec
 		r.Containers = append(r.Containers, c)
+	}
+	// A container crash-looping on OOM kills has no cgroup between restarts, so the scan misses it; pod status
+	// still carries its restarts and OOMKilled, which is the evidence that matters.
+	for id, m := range byID {
+		if !seen[id] {
+			r.Containers = append(r.Containers, container(id, m))
+		}
 	}
 	sort.Slice(r.Containers, func(i, j int) bool {
 		x, y := r.Containers[i], r.Containers[j]
