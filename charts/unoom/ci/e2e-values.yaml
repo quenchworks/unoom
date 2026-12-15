@@ -1,0 +1,9 @@
+# Fast settings for the kind end-to-end test (make e2e): a 5 minute window, reconciled every 10 s.
+agent:
+  interval: 5s
+operator:
+  # Two replicas: the e2e passes only if leader election hands the work to exactly one of them.
+  replicas: 2
+  interval: 10s
+  window: 5m
+  admissionWarning: true

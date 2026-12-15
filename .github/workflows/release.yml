@@ -1,0 +1,109 @@
+# Cut a release: Actions > release > Run workflow. The version comes from hack/next-version.sh
+# (MAJOR.MINOR.YYYYMMDDNN). Publishes the tag, binaries with checksums, a signed multi-arch image with SBOM and
+# provenance, and the packaged chart, all on one GitHub release.
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: MAJOR.MINOR of the release
+        default: "1.0"
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write       # tag and release
+      packages: write       # ghcr.io/quenchworks/unoom
+      id-token: write       # keyless cosign
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+
+      - name: Version
+        id: v
+        env:
+          BASE: ${{ inputs.base }}
+        run: echo "version=$(hack/next-version.sh)" >> "$GITHUB_OUTPUT"
+
+      - name: Lint and test
+        run: make lint test chart-lint
+
+      - name: Binaries and chart
+        run: make dist VERSION=${{ steps.v.outputs.version }}
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Image
+        id: image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: mode=max
+          sbom: true
+          build-args: VERSION=${{ steps.v.outputs.version }}
+          tags: |
+            ghcr.io/quenchworks/unoom:${{ steps.v.outputs.version }}
+            ghcr.io/quenchworks/unoom:latest
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign image and checksums
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+          # GHCR has no referrers API, so a signature becomes a sha256-<digest> tag. Kept in its own package,
+          # it cannot become the newest version of the image package, whose page shows the newest pull command.
+          COSIGN_REPOSITORY: ghcr.io/quenchworks/unoom-signatures
+        run: |
+          cosign sign --yes "ghcr.io/quenchworks/unoom@${DIGEST}"
+          cosign verify "ghcr.io/quenchworks/unoom@${DIGEST}" --certificate-identity-regexp '^https://github.com/quenchworks/unoom/' --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null
+          cosign sign-blob --yes --bundle dist/checksums.txt.sigstore.json dist/checksums.txt
+
+      - name: Tag and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V: ${{ steps.v.outputs.version }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          git tag "v${V}"
+          git push origin "v${V}"
+          # what changed: this minor's CHANGELOG section (commits land on main without PRs, so generated notes are empty)
+          changes="$(awk -v h="## ${V%.*} " 'index($0, h) == 1 {f = 1; next} f && /^## / {exit} f' CHANGELOG.md | sed '/./,$!d')"
+          [ -n "$changes" ] || { echo "CHANGELOG.md has no '## ${V%.*} ' section"; exit 1; }
+          cat > notes.md <<NOTES
+          ## Changes
+
+          ${changes}
+
+          ## Install
+
+          \`\`\`bash
+          go install github.com/quenchworks/unoom/src/cmd/unoom@v${V}
+          docker pull ghcr.io/quenchworks/unoom@${DIGEST}
+          helm install unoom oci://ghcr.io/quenchworks/charts/unoom -n unoom-system --create-namespace
+          # Grafana without the dashboard sidecar: Dashboards > New > Import, paste this URL
+          https://github.com/quenchworks/unoom/releases/download/v${V}/unoom-dashboard_${V}.json
+          \`\`\`
+
+          ## Verify
+
+          \`\`\`bash
+          COSIGN_REPOSITORY=ghcr.io/quenchworks/unoom-signatures cosign verify ghcr.io/quenchworks/unoom@${DIGEST} --certificate-identity-regexp '^https://github.com/quenchworks/unoom/' --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          cosign verify-blob checksums.txt --bundle checksums.txt.sigstore.json --certificate-identity-regexp '^https://github.com/quenchworks/unoom/' --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          sha256sum -c checksums.txt --ignore-missing
+          \`\`\`
+          NOTES
+          gh release create "v${V}" dist/*.tar.gz dist/*.tgz dist/unoom-dashboard_*.json dist/checksums.txt* --title "v${V}" --notes-file notes.md --generate-notes

@@ -1,0 +1,13 @@
+apiVersion: v2
+name: unoom
+description: Find containers OOM killed by, or living at, their memory limits; report them per workload, alert, and raise the limit where you opt in.
+type: application
+version: 0.1.0
+appVersion: "dev"
+home: https://github.com/quenchworks/unoom
+sources: [https://github.com/quenchworks/unoom]
+keywords: [memory, oom, oomkilled, limits, operator, prometheus]
+dependencies:
+  - name: quench-common
+    version: 0.0.15
+    repository: oci://ghcr.io/quenchworks/charts
