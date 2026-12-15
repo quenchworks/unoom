@@ -44,7 +44,7 @@ func Execute(ctx context.Context) int {
 		},
 	}
 	root.PersistentFlags().String("log-level", env("LOG_LEVEL", "info"), "debug, info, warn or error")
-	root.AddCommand(agentCmd(), operatorCmd(), topCmd(), &cobra.Command{
+	root.AddCommand(agentCmd(), operatorCmd(), policyCmd(), probeCmd(), topCmd(), &cobra.Command{
 		Use: "version", Short: "Print the version", Args: cobra.NoArgs,
 		Run: func(cmd *cobra.Command, _ []string) { fmt.Fprintln(cmd.OutOrStdout(), Version) },
 	})
