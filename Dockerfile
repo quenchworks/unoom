@@ -12,7 +12,7 @@ RUN ["go", "mod", "download"]
 COPY src/ ./src/
 RUN ["go", "build", "-o", "/tmp/unoom", "./src/cmd/unoom"]
 
-FROM ghcr.io/quenchworks/images/static:latest@sha256:c01e0d7074270e519f87bd6a866ae9a5a2d24ed19017efe59bf585e44894b8a1
+FROM ghcr.io/quenchworks/images/static:latest@sha256:40f7b14a295980f410f31ace75078ffb1649dedee09e6c68d07ed5b3fd05eae2
 COPY --from=build /tmp/unoom /usr/bin/unoom
 USER 1001:1001
 ENTRYPOINT ["/usr/bin/unoom"]
