@@ -170,3 +170,40 @@ func TestRemediateCapAndExclude(t *testing.T) {
 		t.Fatalf("excluded container raised: %q", msg)
 	}
 }
+
+// An init container OOM killed during start-up is raised in initContainers, and restore puts it back; the app
+// container beside it, which was not short of memory, keeps its limit.
+func TestRemediateInitContainer(t *testing.T) {
+	wk := workloadKey{Namespace: "ns", Kind: "Deployment", Name: "web"}
+	st := v1.MemoryReportStatus{Containers: []v1.ContainerStatus{
+		{Name: "migrate", LimitBytes: 64 * mi, PeakBytes: 64 * mi, OOMKills: 1},
+		{Name: "app", LimitBytes: 64 * mi, PeakBytes: 10 * mi},
+	}}
+	ctx := context.Background()
+	d := deployment(map[string]string{v1.RaiseMemoryLimitAnnotation: "true"}, "")
+	_ = unstructured.SetNestedSlice(d.Object, []any{
+		map[string]any{"name": "migrate", "resources": map[string]any{"limits": map[string]any{"memory": "64Mi"}}},
+	}, "spec", "template", "spec", "initContainers")
+	o := &operator{cfg: Config{Threshold: 0.9, RaiseFactor: 1.5, Headroom: 0.25}, dyn: dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), d), raisedWk: map[workloadKey]bool{}, windows: map[workloadKey]map[string]*series{}}
+	initLimit := func() string {
+		got, _ := o.dyn.Resource(workloadGVR["Deployment"]).Namespace("ns").Get(ctx, "web", metav1.GetOptions{})
+		ctrs, _, _ := unstructured.NestedSlice(got.Object, "spec", "template", "spec", "initContainers")
+		l, _, _ := unstructured.NestedString(ctrs[0].(map[string]any), "resources", "limits", "memory")
+		return l
+	}
+	msg, _, err := o.remediate(ctx, wk, st)
+	if l, _, ann := resources(t, o); err != nil || msg != "raised limits.memory on migrate (64Mi to 96Mi)" || initLimit() != "96Mi" || l != "64Mi" || ann[v1.RaisedMemoryLimitsAnnotation] != `{"migrate":"64Mi"}` {
+		t.Fatalf("raise: msg=%q err=%v init=%s app=%s ann=%v", msg, err, initLimit(), l, ann)
+	}
+	rc := o.dyn.Resource(workloadGVR["Deployment"]).Namespace("ns")
+	got, _ := rc.Get(ctx, "web", metav1.GetOptions{})
+	a := got.GetAnnotations()
+	a[v1.RestoreAnnotation] = "true"
+	got.SetAnnotations(a)
+	if _, err := rc.Update(ctx, got, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if msg, err := o.restore(ctx, wk); err != nil || msg != "restored limits.memory on migrate (64Mi)" || initLimit() != "64Mi" {
+		t.Fatalf("restore: msg=%q err=%v init=%s", msg, err, initLimit())
+	}
+}

@@ -34,6 +34,29 @@ spec:
       resizePolicy: [{ resourceName: memory, restartPolicy: RestartContainer }]
       resources: { requests: { memory: 32Mi }, limits: { memory: 64Mi } }
 POD
+# an init container OOM killed during start-up holds the pod in Init until its own limit is raised
+kubectl apply -f - <<'INIT'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: leak-init
+  annotations: { unoom.quench-works.com/raise-memory-limit: "true" }
+spec:
+  selector: { matchLabels: { app: leak-init } }
+  template:
+    metadata: { labels: { app: leak-init } }
+    spec:
+      initContainers:
+        - name: migrate
+          image: ghcr.io/quenchworks/images/busybox@sha256:5c357f5a8445ac363c19e994059a1bc2b5a3c060ca3a37eda53a95ffd9eb295b
+          command: ["sh", "-c", "dd if=/dev/zero of=/dev/null bs=70M count=1"]
+          resources: { limits: { memory: 64Mi } }
+      containers:
+        - name: app
+          image: ghcr.io/quenchworks/images/busybox@sha256:5c357f5a8445ac363c19e994059a1bc2b5a3c060ca3a37eda53a95ffd9eb295b
+          command: ["sleep", "3600"]
+          resources: { limits: { memory: 64Mi } }
+INIT
 kubectl create namespace optin --dry-run=client -o yaml | kubectl apply -f -
 kubectl annotate --overwrite namespace optin unoom.quench-works.com/raise-memory-limit=true
 sed -e '/raise-memory-limit: "true"/d' examples/oom-deployment.yaml | kubectl -n optin apply -f -
@@ -56,6 +79,15 @@ until [[ "$(limit leak)" == 64Mi ]]; do
 done
 [[ -z "$(kubectl get deploy leak -o jsonpath='{.metadata.annotations.unoom\.quench-works\.com/raised-memory-limits}')" ]] || fail "restore left its bookkeeping"
 kubectl delete deploy leak --wait=false
+
+initlimit() { kubectl get deploy leak-init -o jsonpath='{.spec.template.spec.initContainers[0].resources.limits.memory}'; }
+until [[ " 96Mi 144Mi " == *" $(initlimit) "* ]]; do
+  ((SECONDS < deadline)) || { kubectl get deploy leak-init -o yaml; fail "init container limit not raised"; }
+  sleep 10
+done
+[[ "$(limit leak-init)" == 64Mi ]] || fail "the app container beside the init container was raised: $(limit leak-init)"
+kubectl rollout status deploy/leak-init --timeout=180s
+kubectl delete deploy leak-init --wait=false
 
 until [[ " 96Mi 144Mi " == *" $(limit leak optin) "* ]]; do
   ((SECONDS < deadline)) || { kubectl -n optin get deploy leak -o yaml; fail "namespace opt-in did not raise the limit"; }
@@ -106,4 +138,4 @@ until grep -q '"msg":"seeded window","workloads":[1-9]' <<<"$(oplogs)"; do
   ((SECONDS < deadline)) || fail "restarted operator did not seed its window from MemoryReports"
   sleep 5
 done
-echo "e2e ok: OOM kill reported, limits.memory raised 64Mi to $raised (request kept 32Mi) and restored, namespace opt-in raised a limit, the policy denied lowering it, a running pod resized, report-only kept its limit with a proposed patch, admission warned on the OOM-killed limit, window seeded after a restart"
+echo "e2e ok: OOM kill reported, limits.memory raised 64Mi to $raised (request kept 32Mi) and restored, an OOM-killed init container raised, namespace opt-in raised a limit, the policy denied lowering it, a running pod resized, report-only kept its limit with a proposed patch, admission warned on the OOM-killed limit, window seeded after a restart"

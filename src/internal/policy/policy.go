@@ -50,8 +50,9 @@ func List(ctx context.Context, dyn dynamic.Interface, namespace string) ([]Fixed
 			if err := json.Unmarshal([]byte(ann[v1.RaisedMemoryLimitsAnnotation]), &kept); err != nil {
 				continue
 			}
+			inits, _, _ := unstructured.NestedSlice(o.Object, "spec", "template", "spec", "initContainers")
 			ctrs, _, _ := unstructured.NestedSlice(o.Object, "spec", "template", "spec", "containers")
-			for _, raw := range ctrs {
+			for _, raw := range slices.Concat(inits, ctrs) {
 				c, _ := raw.(map[string]any)
 				name, _ := c["name"].(string)
 				lim, ok, _ := unstructured.NestedString(c, "resources", "limits", "memory")
@@ -102,7 +103,7 @@ func Render(fixed []Fixed, action, format string) ([]byte, error) {
 		// Gatekeeper's audit has no request; an object it audits always carries its namespace
 		map[string]any{"name": "key", "expression": "object.kind + '/' + (has(object.metadata.namespace) && object.metadata.namespace != '' ? object.metadata.namespace : request.namespace) + '/' + object.metadata.name"},
 		map[string]any{"name": "fixed", "expression": "variables.key in variables.floors ? variables.floors[variables.key] : {}"},
-		map[string]any{"name": "lowered", "expression": "object.spec.template.spec.containers.filter(c, c.name in variables.fixed && has(c.resources) && has(c.resources.limits) && 'memory' in c.resources.limits && quantity(c.resources.limits.memory).asInteger() < variables.fixed[c.name]).map(c, c.name)"},
+		map[string]any{"name": "lowered", "expression": "((has(object.spec.template.spec.initContainers) ? object.spec.template.spec.initContainers : []) + object.spec.template.spec.containers).filter(c, c.name in variables.fixed && has(c.resources) && has(c.resources.limits) && 'memory' in c.resources.limits && quantity(c.resources.limits.memory).asInteger() < variables.fixed[c.name]).map(c, c.name)"},
 	}
 	validations := []any{map[string]any{
 		"expression":        "size(variables.lowered) == 0",

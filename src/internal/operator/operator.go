@@ -638,26 +638,28 @@ func (o *operator) remediate(ctx context.Context, wk workloadKey, st v1.MemoryRe
 		delete(o.windows, wk)
 		return "raised limits.memory on running pods: " + strings.Join(done, ", "), "", nil
 	}
-	ctrs, _, _ := unstructured.NestedSlice(obj.Object, "spec", "template", "spec", "containers")
 	var ops []patchOp
 	var done []string
-	for i, raw := range ctrs {
-		c, _ := raw.(map[string]any)
-		name, _ := c["name"].(string)
-		limit, ok, _ := unstructured.NestedFieldNoCopy(c, "resources", "limits", "memory")
-		if !ok {
-			continue
+	for _, list := range containerLists {
+		ctrs, _, _ := unstructured.NestedSlice(obj.Object, "spec", "template", "spec", list)
+		for i, raw := range ctrs {
+			c, _ := raw.(map[string]any)
+			name, _ := c["name"].(string)
+			limit, ok, _ := unstructured.NestedFieldNoCopy(c, "resources", "limits", "memory")
+			if !ok {
+				continue
+			}
+			n, ok := next(name, limit)
+			if !ok {
+				continue
+			}
+			base := fmt.Sprintf("/spec/template/spec/%s/%d/resources", list, i)
+			ops = append(ops, patchOp{"test", base + "/limits/memory", limit}, patchOp{"replace", base + "/limits/memory", n})
+			if req, ok, _ := unstructured.NestedFieldNoCopy(c, "resources", "requests", "memory"); ok && equalQuantity(req, limit) {
+				ops = append(ops, patchOp{"replace", base + "/requests/memory", n})
+			}
+			done = append(done, fmt.Sprintf("%s (%v to %s)", name, limit, n))
 		}
-		n, ok := next(name, limit)
-		if !ok {
-			continue
-		}
-		base := fmt.Sprintf("/spec/template/spec/containers/%d/resources", i)
-		ops = append(ops, patchOp{"test", base + "/limits/memory", limit}, patchOp{"replace", base + "/limits/memory", n})
-		if req, ok, _ := unstructured.NestedFieldNoCopy(c, "resources", "requests", "memory"); ok && equalQuantity(req, limit) {
-			ops = append(ops, patchOp{"replace", base + "/requests/memory", n})
-		}
-		done = append(done, fmt.Sprintf("%s (%v to %s)", name, limit, n))
 	}
 	if len(ops) == 0 {
 		return "", "", nil
@@ -681,6 +683,11 @@ func (o *operator) remediate(ctx context.Context, wk workloadKey, st v1.MemoryRe
 	delete(o.windows, wk)
 	return "raised limits.memory on " + strings.Join(done, ", "), "", nil
 }
+
+// containerLists are the pod spec fields remediate and restore patch. Names are unique across both, so a
+// container is found by name whichever list it is in. Running pods are resized for containers only: an init
+// container has finished by the time a resize could reach it.
+var containerLists = []string{"initContainers", "containers"}
 
 func equalQuantity(a, b any) bool {
 	x, err1 := resource.ParseQuantity(fmt.Sprint(a))
@@ -714,21 +721,23 @@ func (o *operator) restore(ctx context.Context, wk workloadKey) (string, error) 
 			return "", err
 		}
 	} else {
-		ctrs, _, _ := unstructured.NestedSlice(obj.Object, "spec", "template", "spec", "containers")
-		for i, raw := range ctrs {
-			c, _ := raw.(map[string]any)
-			name, _ := c["name"].(string)
-			limit, ok := kept[name]
-			cur, has, _ := unstructured.NestedFieldNoCopy(c, "resources", "limits", "memory")
-			if !ok || !has {
-				continue
+		for _, list := range containerLists {
+			ctrs, _, _ := unstructured.NestedSlice(obj.Object, "spec", "template", "spec", list)
+			for i, raw := range ctrs {
+				c, _ := raw.(map[string]any)
+				name, _ := c["name"].(string)
+				limit, ok := kept[name]
+				cur, has, _ := unstructured.NestedFieldNoCopy(c, "resources", "limits", "memory")
+				if !ok || !has {
+					continue
+				}
+				base := fmt.Sprintf("/spec/template/spec/%s/%d/resources", list, i)
+				ops = append(ops, patchOp{"replace", base + "/limits/memory", limit})
+				if req, ok, _ := unstructured.NestedFieldNoCopy(c, "resources", "requests", "memory"); ok && equalQuantity(req, cur) {
+					ops = append(ops, patchOp{"replace", base + "/requests/memory", limit})
+				}
+				done = append(done, fmt.Sprintf("%s (%v)", name, limit))
 			}
-			base := fmt.Sprintf("/spec/template/spec/containers/%d/resources", i)
-			ops = append(ops, patchOp{"replace", base + "/limits/memory", limit})
-			if req, ok, _ := unstructured.NestedFieldNoCopy(c, "resources", "requests", "memory"); ok && equalQuantity(req, cur) {
-				ops = append(ops, patchOp{"replace", base + "/requests/memory", limit})
-			}
-			done = append(done, fmt.Sprintf("%s (%v)", name, limit))
 		}
 	}
 	nsAnn := o.namespaceOptIn(ctx, wk.Namespace)

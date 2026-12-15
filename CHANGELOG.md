@@ -3,6 +3,12 @@
 What changed in each release, newest first. Versions are MAJOR.MINOR.YYYYMMDDNN; a minor can ship more
 than once in a day, and each line names the issue that tracked it. What comes next is in [ROADMAP.md](ROADMAP.md).
 
+## 1.1 (2026-12-16)
+
+- **Init containers.** An init container OOM killed during start-up is measured, reported and, when the workload
+  opts in, raised in its template; restore puts it back. The policy export and the chart's admission warning
+  cover init containers too. A running pod's init containers have finished, so they are not resized (#3).
+
 ## 1.0 (2026-12-16)
 
 - **`unoom top`.** OOM kills from pod status and working set against `limits.memory` from each kubelet's

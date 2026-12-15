@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -115,11 +116,12 @@ func (a *agent) sample(ctx context.Context) error {
 	}
 	byID := map[string]meta{}
 	for _, p := range pods {
+		// init containers too: one that is OOM killed during start-up holds the whole pod in Init
 		spec := map[string]corev1.Container{}
-		for _, c := range p.Spec.Containers {
+		for _, c := range slices.Concat(p.Spec.InitContainers, p.Spec.Containers) {
 			spec[c.Name] = c
 		}
-		for _, st := range p.Status.ContainerStatuses {
+		for _, st := range slices.Concat(p.Status.InitContainerStatuses, p.Status.ContainerStatuses) {
 			if _, id, ok := strings.Cut(st.ContainerID, "://"); ok {
 				byID[id] = meta{p, spec[st.Name], st}
 			}
