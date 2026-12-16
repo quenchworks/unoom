@@ -1,7 +1,11 @@
 # unoom
 
+**English** · [العربية](README.ar.md) · [Español](README.es.md)
+
 <p align="center">
   <a href="https://github.com/quenchworks/unoom/actions/workflows/ci.yml"><img src="https://github.com/quenchworks/unoom/actions/workflows/ci.yml/badge.svg" alt="ci"></a>
+  <a href="https://quench-works.com/images/unoom"><img src="https://img.shields.io/badge/image-ghcr.io%2Fquenchworks-black" alt="image"></a>
+  <a href="https://quench-works.com/charts/unoom"><img src="https://img.shields.io/badge/helm-chart-black" alt="Helm chart"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-black" alt="MIT"></a>
 </p>
 
