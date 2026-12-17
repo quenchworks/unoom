@@ -88,7 +88,11 @@ dist: chart-deps ## Release artifacts in dist/: a tarball per platform, the pack
 	  GOOS=$$os GOARCH=$$arch $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $$out/unoom ./src/cmd/unoom; \
 	  tar -czf dist/unoom_$(VERSION)_$${os}_$${arch}.tar.gz -C $$out unoom -C $(CURDIR) LICENSE README.md; \
 	done
-	@helm package $(CHART) --version $(VERSION) --app-version $(VERSION) -d dist >/dev/null
+	@# the release chart pulls the catalog image of this version, not the "dev" tag in values.yaml
+	@mkdir -p dist/build/chart && cp -r $(CHART) dist/build/chart/
+	@sed -i 's/^  tag: "dev"/  tag: "$(VERSION)"/' dist/build/chart/unoom/values.yaml
+	@grep -q '^  tag: "$(VERSION)"' dist/build/chart/unoom/values.yaml
+	@helm package dist/build/chart/unoom --version $(VERSION) --app-version $(VERSION) -d dist >/dev/null
 	@cp $(CHART)/dashboards/unoom.json dist/unoom-dashboard_$(VERSION).json
 	@cd dist && sha256sum unoom*$(VERSION)* > checksums.txt
 	@cat dist/checksums.txt
