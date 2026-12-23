@@ -86,6 +86,7 @@ type workloadKey struct{ Namespace, Kind, Name string }
 // working set and PSI read at that moment.
 type sample struct {
 	at             time.Time
+	limit          int64 // the pod's own limit, which during a rollout is not every pod's
 	kills, hits    uint64
 	workingSet     uint64
 	someUs, fullUs uint64
@@ -428,6 +429,7 @@ func (o *operator) add(wk workloadKey, c report.Container, s sample) {
 	if c.Pod != "" {
 		se.pods[c.Pod] = true
 	}
+	s.limit = c.LimitBytes
 	se.samples = append(se.samples, s)
 }
 
@@ -612,6 +614,9 @@ func (o *operator) remediate(ctx context.Context, wk workloadKey, st v1.MemoryRe
 		if err != nil {
 			return "", false
 		}
+		if c = o.atLimit(wk, name, q.Value(), thr); !o.hurting(c, thr) {
+			return "", false
+		}
 		n := raisedBytes(q.Value(), c.PeakBytes, o.cfg.RaiseFactor, o.cfg.Headroom, cap)
 		if n == 0 {
 			return "", false
@@ -678,10 +683,21 @@ func (o *operator) remediate(ctx context.Context, wk workloadKey, st v1.MemoryRe
 		return "", "", fmt.Errorf("patch %s/%s: %w", wk.Kind, wk.Name, err)
 	}
 	o.raisedWk[wk] = true
-	// judge the next step on pods at the new limit only.
-	// ponytail: old pods still rolling out can report into the fresh window and cost one extra step.
 	delete(o.windows, wk)
 	return "raised limits.memory on " + strings.Join(done, ", "), "", nil
+}
+
+// atLimit judges a container only on pods whose own limit was at least limit. A rollout keeps old pods running
+// after a raise, and their OOM kills say nothing about the new limit.
+func (o *operator) atLimit(wk workloadKey, name string, limit int64, thr float64) v1.ContainerStatus {
+	se := *o.windows[wk][name]
+	se.limit, se.samples = limit, nil
+	for _, s := range o.windows[wk][name].samples {
+		if s.limit >= limit {
+			se.samples = append(se.samples, s)
+		}
+	}
+	return o.summarize(wk, map[string]*series{name: &se}, thr).Containers[0]
 }
 
 // containerLists are the pod spec fields remediate and restore patch. Names are unique across both, so a

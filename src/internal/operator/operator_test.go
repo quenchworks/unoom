@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -97,17 +98,45 @@ func resources(t *testing.T, o *operator) (limit, request string, ann map[string
 	return limit, request, got.GetAnnotations()
 }
 
+// observe records one pod's sample at limit and returns the judgement reconcile would hand to remediate.
+func observe(o *operator, wk workloadKey, name string, limit, peak int64, kills uint64) v1.MemoryReportStatus {
+	if o.windows == nil {
+		o.windows = map[workloadKey]map[string]*series{}
+	}
+	o.add(wk, report.Container{Container: name, LimitBytes: limit}, sample{at: time.Now(), kills: kills, workingSet: uint64(peak)})
+	return o.summarize(wk, o.windows[wk], o.cfg.Threshold)
+}
+
+// A pod of the old template that is OOM killed after the raise, while the rollout is under way, says nothing
+// about the new limit; a kill at the new limit does.
+func TestRemediateIgnoresOldPods(t *testing.T) {
+	wk := workloadKey{Namespace: "ns", Kind: "Deployment", Name: "web"}
+	ctx := context.Background()
+	o := &operator{cfg: Config{Threshold: 0.9, RaiseFactor: 1.5, Headroom: 0.25}, dyn: dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), deployment(map[string]string{v1.RaiseMemoryLimitAnnotation: "true"}, "")), raisedWk: map[workloadKey]bool{}}
+	if _, _, err := o.remediate(ctx, wk, observe(o, wk, "app", 64*mi, 64*mi, 1)); err != nil {
+		t.Fatal(err)
+	}
+	observe(o, wk, "app", 64*mi, 64*mi, 1)
+	for _, st := range []v1.MemoryReportStatus{observe(o, wk, "app", 64*mi, 64*mi, 1), observe(o, wk, "app", 96*mi, 73*mi, 0)} {
+		if msg, _, err := o.remediate(ctx, wk, st); err != nil || msg != "" {
+			t.Fatalf("raised on an old pod's kill: msg=%q err=%v", msg, err)
+		}
+	}
+	if msg, _, err := o.remediate(ctx, wk, observe(o, wk, "app", 96*mi, 96*mi, 1)); err != nil || msg != "raised limits.memory on app (96Mi to 144Mi)" {
+		t.Fatalf("kill at the new limit: msg=%q err=%v", msg, err)
+	}
+}
+
 // Without the opt-in the patch comes back as a proposal and nothing changes. With it the limit goes up, a request
 // equal to the limit goes with it (Guaranteed stays Guaranteed), a lower request stays, and restore=true puts
 // the first limit and request back and drops the bookkeeping.
 func TestRemediateAndRestore(t *testing.T) {
 	wk := workloadKey{Namespace: "ns", Kind: "Deployment", Name: "web"}
-	st := v1.MemoryReportStatus{Containers: []v1.ContainerStatus{{Name: "app", LimitBytes: 64 * mi, PeakBytes: 64 * mi, OOMKills: 2}}}
 	cfg := Config{Threshold: 0.9, RaiseFactor: 1.5, Headroom: 0.25}
 	ctx := context.Background()
 
 	o := &operator{cfg: cfg, dyn: dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), deployment(nil, "")), raisedWk: map[workloadKey]bool{}}
-	msg, proposed, err := o.remediate(ctx, wk, st)
+	msg, proposed, err := o.remediate(ctx, wk, observe(o, wk, "app", 64*mi, 64*mi, 2))
 	if err != nil || msg != "" || !strings.Contains(proposed, `"op":"replace","path":"/spec/template/spec/containers/0/resources/limits/memory","value":"96Mi"`) {
 		t.Fatalf("dry run: msg=%q err=%v proposed=%s", msg, err, proposed)
 	}
@@ -117,7 +146,7 @@ func TestRemediateAndRestore(t *testing.T) {
 
 	for _, req := range []string{"64Mi", "32Mi"} {
 		o := &operator{cfg: cfg, dyn: dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), deployment(map[string]string{v1.RaiseMemoryLimitAnnotation: "true"}, req)), raisedWk: map[workloadKey]bool{}, windows: map[workloadKey]map[string]*series{}}
-		msg, proposed, err := o.remediate(ctx, wk, st)
+		msg, proposed, err := o.remediate(ctx, wk, observe(o, wk, "app", 64*mi, 64*mi, 2))
 		if err != nil || proposed != "" || msg != "raised limits.memory on app (64Mi to 96Mi)" {
 			t.Fatalf("opted in: msg=%q proposed=%q err=%v", msg, proposed, err)
 		}
@@ -131,7 +160,7 @@ func TestRemediateAndRestore(t *testing.T) {
 		}
 
 		// a second raise keeps the first limit on record
-		msg, _, _ = o.remediate(ctx, wk, v1.MemoryReportStatus{Containers: []v1.ContainerStatus{{Name: "app", LimitBytes: 96 * mi, PeakBytes: 96 * mi, OOMKills: 1}}})
+		msg, _, _ = o.remediate(ctx, wk, observe(o, wk, "app", 96*mi, 96*mi, 1))
 		if l, _, ann := resources(t, o); l != "144Mi" || ann[v1.RaisedMemoryLimitsAnnotation] != `{"app":"64Mi"}` || msg == "" {
 			t.Fatalf("second raise: limit=%s ann=%v msg=%q", l, ann, msg)
 		}
@@ -155,18 +184,17 @@ func TestRemediateAndRestore(t *testing.T) {
 // The cap holds, and an excluded container is never raised.
 func TestRemediateCapAndExclude(t *testing.T) {
 	wk := workloadKey{Namespace: "ns", Kind: "Deployment", Name: "web"}
-	st := v1.MemoryReportStatus{Containers: []v1.ContainerStatus{{Name: "app", LimitBytes: 64 * mi, PeakBytes: 64 * mi, OOMKills: 1}}}
 	cfg := Config{Threshold: 0.9, RaiseFactor: 1.5, Headroom: 0.25}
 	ctx := context.Background()
 	o := &operator{cfg: cfg, dyn: dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), deployment(map[string]string{v1.RaiseMemoryLimitAnnotation: "true", v1.MaxMemoryLimitAnnotation: "80Mi"}, "")), raisedWk: map[workloadKey]bool{}, windows: map[workloadKey]map[string]*series{}}
-	if _, _, err := o.remediate(ctx, wk, st); err != nil {
+	if _, _, err := o.remediate(ctx, wk, observe(o, wk, "app", 64*mi, 64*mi, 1)); err != nil {
 		t.Fatal(err)
 	}
 	if l, _, _ := resources(t, o); l != "80Mi" {
 		t.Fatalf("cap: limit=%s", l)
 	}
 	o = &operator{cfg: cfg, dyn: dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), deployment(map[string]string{v1.RaiseMemoryLimitAnnotation: "true", v1.ExcludeContainersAnnotation: "app"}, "")), raisedWk: map[workloadKey]bool{}}
-	if msg, _, _ := o.remediate(ctx, wk, st); msg != "" {
+	if msg, _, _ := o.remediate(ctx, wk, observe(o, wk, "app", 64*mi, 64*mi, 2)); msg != "" {
 		t.Fatalf("excluded container raised: %q", msg)
 	}
 }
@@ -175,10 +203,6 @@ func TestRemediateCapAndExclude(t *testing.T) {
 // container beside it, which was not short of memory, keeps its limit.
 func TestRemediateInitContainer(t *testing.T) {
 	wk := workloadKey{Namespace: "ns", Kind: "Deployment", Name: "web"}
-	st := v1.MemoryReportStatus{Containers: []v1.ContainerStatus{
-		{Name: "migrate", LimitBytes: 64 * mi, PeakBytes: 64 * mi, OOMKills: 1},
-		{Name: "app", LimitBytes: 64 * mi, PeakBytes: 10 * mi},
-	}}
 	ctx := context.Background()
 	d := deployment(map[string]string{v1.RaiseMemoryLimitAnnotation: "true"}, "")
 	_ = unstructured.SetNestedSlice(d.Object, []any{
@@ -191,7 +215,8 @@ func TestRemediateInitContainer(t *testing.T) {
 		l, _, _ := unstructured.NestedString(ctrs[0].(map[string]any), "resources", "limits", "memory")
 		return l
 	}
-	msg, _, err := o.remediate(ctx, wk, st)
+	observe(o, wk, "app", 64*mi, 10*mi, 0)
+	msg, _, err := o.remediate(ctx, wk, observe(o, wk, "migrate", 64*mi, 64*mi, 1))
 	if l, _, ann := resources(t, o); err != nil || msg != "raised limits.memory on migrate (64Mi to 96Mi)" || initLimit() != "96Mi" || l != "64Mi" || ann[v1.RaisedMemoryLimitsAnnotation] != `{"migrate":"64Mi"}` {
 		t.Fatalf("raise: msg=%q err=%v init=%s app=%s ann=%v", msg, err, initLimit(), l, ann)
 	}
